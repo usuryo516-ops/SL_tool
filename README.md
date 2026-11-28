@@ -274,7 +274,7 @@ results/
 
 本ソフトウェアは **MIT License** のもとで公開されています。
 
-* **著作権者**: 宇杉竜一 (Ryuichi Usugi)
+* **著作権者**: 宇杉竜一 (Ryoichi Usugi)
 
 * **ライセンス概要**:
 
