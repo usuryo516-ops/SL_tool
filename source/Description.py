@@ -21,6 +21,13 @@ import whisper
 from janome.tokenizer import Tokenizer
 from PIL import Image, ImageTk
 
+try:
+    import librosa
+    LIBROSA_AVAILABLE = True
+except ImportError:
+    librosa = None
+    LIBROSA_AVAILABLE = False
+
 # ============================================================
 # 基本設定
 # ============================================================
@@ -30,7 +37,7 @@ FS = 44100
 DEFAULT_WHISPER_MODEL_NAME = "turbo"
 DEFAULT_MAX_DURATION = 300  # デフォルト制限時間：300秒
 
-# この値未満の最大振幅なら「無音」として扱う（デフォルト：0.08）
+# この値未満の最大振幅なら「閾値未満」として記録（完全無音 1e-4 以下のみスキップ）
 SILENCE_THRESHOLD = 0.08
 SILENCE_THRESHOLD_OPTIONS = [
     (0.02, "0.02（低：感度高・小声やマイクが遠い場合）"),
@@ -1081,30 +1088,43 @@ def get_audio_duration_seconds(audio_path):
         return 0.0
 
 # ============================================================
-# 無音判定
+# 音声振幅・無音判定・16kHz配列変換
 # ============================================================
 
-def is_silent_audio(audio_path, threshold=None):
-    th = SILENCE_THRESHOLD if threshold is None else threshold
+def get_audio_peak_amplitude(audio_path):
     try:
-        audio_data, samplerate = sf.read(
-            audio_path,
-            dtype="float32"
-        )
-
+        audio_data, _ = sf.read(audio_path, dtype="float32")
         if audio_data is None or len(audio_data) == 0:
-            return True
+            return 0.0
+        return float(np.abs(audio_data).max())
+    except Exception:
+        return 0.0
 
-        if audio_data.ndim > 1:
-            audio_data = audio_data[:, 0]
 
-        max_amplitude = float(np.abs(audio_data).max())
+def is_silent_audio(audio_path, threshold=None):
+    # 完全無音（1e-4 以下）のみスキップし、微小音でも文字起こしを試行する
+    return get_audio_peak_amplitude(audio_path) <= 1e-4
 
-        return max_amplitude < th
 
-    except Exception as e:
-        print(f"[警告] 無音判定に失敗しました: {e}")
-        return False
+def load_audio_16k_mono(audio_path):
+    data_a, sr_a = sf.read(audio_path, dtype="float32")
+    if data_a is None or len(data_a) == 0:
+        return np.zeros(0, dtype=np.float32)
+    if data_a.ndim > 1:
+        data_a = np.mean(data_a, axis=1)
+    data_a = np.asarray(data_a, dtype=np.float32)
+
+    if sr_a != 16000:
+        if LIBROSA_AVAILABLE:
+            data_a = librosa.resample(data_a, orig_sr=sr_a, target_sr=16000).astype(np.float32)
+        else:
+            duration_sec = len(data_a) / float(sr_a)
+            target_len = max(1, int(round(duration_sec * 16000)))
+            old_x = np.linspace(0.0, duration_sec, num=len(data_a), endpoint=False)
+            new_x = np.linspace(0.0, duration_sec, num=target_len, endpoint=False)
+            data_a = np.interp(new_x, old_x, data_a).astype(np.float32)
+
+    return data_a
 
 # ============================================================
 # Whisper 音声認識
@@ -1115,6 +1135,8 @@ def transcribe_audio(
     model,
     silence_threshold=None
 ):
+    th = SILENCE_THRESHOLD if silence_threshold is None else silence_threshold
+
     if not os.path.exists(audio_path):
         print(
             "[エラー] 音声ファイルが見つかりません: "
@@ -1122,21 +1144,33 @@ def transcribe_audio(
         )
         return {
             "text": "",
-            "utterances": []
+            "utterances": [],
+            "peak_amplitude": 0.0,
+            "status": "音声ファイルなし"
         }
 
-    if is_silent_audio(audio_path, threshold=silence_threshold):
-        print("[無音判定] 録音はほぼ無音のため、Whisperによる文字起こしを行いません。")
+    peak_amp = get_audio_peak_amplitude(audio_path)
+    if peak_amp <= 1e-4:
+        print(f"[無音スキップ] 最大振幅 {peak_amp:.6f} <= 1e-4 のため文字起こしを行いません。")
         return {
             "text": "",
-            "utterances": []
+            "utterances": [],
+            "peak_amplitude": peak_amp,
+            "status": f"無音スキップ（最大振幅 {peak_amp:.6f} <= 1e-4）"
         }
+
+    if peak_amp < th:
+        print(f"[注意] 最大振幅 {peak_amp:.5f} が閾値 {th} 未満ですが、音声があるため文字起こしを実行します。")
+        status_msg = f"閾値未満だが文字起こし実行（最大振幅 {peak_amp:.5f} < 閾値 {th}）"
+    else:
+        status_msg = "正常"
 
     print("\n文字起こしを実行中...")
 
     try:
+        audio_16k = load_audio_16k_mono(audio_path)
         result = model.transcribe(
-            audio_path,
+            audio_16k,
             language="ja",
             task="transcribe",
             temperature=[0.0, 0.2, 0.4],
@@ -1151,7 +1185,9 @@ def transcribe_audio(
         )
         return {
             "text": "",
-            "utterances": []
+            "utterances": [],
+            "peak_amplitude": peak_amp,
+            "status": f"文字起こしエラー: {e}"
         }
 
     utterances = [
@@ -1160,7 +1196,7 @@ def transcribe_audio(
         if segment.get("text", "").strip()
     ]
 
-    full_text = " ".join(utterances).strip()
+    full_text = " ".join(utterances).strip() or result.get("text", "").strip()
 
     for phrase in [
         "ご視聴ありがとうございました",
@@ -1177,7 +1213,9 @@ def transcribe_audio(
 
     return {
         "text": full_text.strip(),
-        "utterances": utterances
+        "utterances": utterances if utterances else ([full_text.strip()] if full_text.strip() else []),
+        "peak_amplitude": peak_amp,
+        "status": status_msg
     }
 
 # ============================================================
@@ -1366,6 +1404,8 @@ def save_trial_txt(
     result
 ):
     analysis = result["analysis"]
+    peak_amp = result.get("peak_amplitude", 0.0)
+    trans_status = result.get("transcription_status", "")
 
     with open(
         output_filename,
@@ -1394,6 +1434,13 @@ def save_trial_txt(
         f.write(
             f"無音判定閾値: {silence_threshold}\n"
         )
+        f.write(
+            f"録音最大振幅: {peak_amp:.6f}\n"
+        )
+        if trans_status:
+            f.write(
+                f"文字起こし状態: {trans_status}\n"
+            )
         f.write(
             f"試行番号: {result['trial']}\n"
         )
@@ -1762,6 +1809,8 @@ if __name__ == "__main__":
             "image": image_filename,
             "audio": audio_file,
             "timed_out": timed_out,
+            "peak_amplitude": transcription.get("peak_amplitude", 0.0),
+            "transcription_status": transcription.get("status", ""),
             "analysis": analysis
         }
 
